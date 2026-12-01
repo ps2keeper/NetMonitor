@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -21,6 +22,8 @@ import nm_config
 import storage
 
 logger = logging.getLogger("netmonitor.collector")
+
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
 UNATTRIBUTED = storage.UNATTRIBUTED
 MAX_PENDING_KEYS = 50000  # 长时间写不进数据库时的内存上限
@@ -72,13 +75,14 @@ def _empty_realtime() -> dict:
 
 class TrafficCollector(threading.Thread):
     def __init__(self, db_file: str | None = None, poll_interval: float | None = None,
-                 resolve_clash=nm_config.resolve_clash, opener=urllib.request.urlopen):
+                 resolve_clash=nm_config.resolve_clash, opener=None):
         super().__init__(daemon=True, name="TrafficCollector")
         self.db_file = db_file or nm_config.DB_FILE
         self.poll_interval = poll_interval or nm_config.POLL_INTERVAL
         self._resolve_clash = resolve_clash
-        self._opener = opener
+        self._opener = opener if opener is not None else _DIRECT_OPENER
         self.lock = threading.Lock()
+        self._db_lock = threading.RLock()
         self.active_conns: dict = {}
         self.realtime_stats = _empty_realtime()
         self.first_poll = True
@@ -324,6 +328,20 @@ class TrafficCollector(threading.Thread):
 
     # --- 写库 -------------------------------------------------------------------
 
+    @contextlib.contextmanager
+    def db_exclusive(self):
+        """独占数据库连接锁：先刷盘并释放当前连接句柄，供在线迁移或 VACUUM 安全执行。"""
+        with self._db_lock:
+            self.flush()
+            self._reset_db()
+            yield
+
+    def switch_db_file(self, new_db_file: str) -> None:
+        with self._db_lock:
+            self._reset_db()
+            self.db_file = new_db_file
+            logger.info("采集服务已切换至新数据库：%s", new_db_file)
+
     def _db(self) -> sqlite3.Connection:
         if self._conn is None:
             # 等锁时间要短：写不进去的数据会保留重试，不能让写库拖慢轮询、错过短连接
@@ -340,46 +358,49 @@ class TrafficCollector(threading.Thread):
 
     def flush(self) -> bool:
         """写入缓冲中的全部增量；失败时保留，下一轮重试。"""
-        if not self.pending_proc and not self.pending_route:
-            return True
-        proc_rows = [(*key, *vals) for key, vals in self.pending_proc.items()]
-        route_rows = [(*key, *vals) for key, vals in self.pending_route.items()]
-        try:
-            storage.write_batch(self._db(), proc_rows, route_rows)
-        except sqlite3.Error as e:
-            self._reset_db()
+        with self._db_lock:
+            if not self.pending_proc and not self.pending_route:
+                return True
+            proc_rows = [(*key, *vals) for key, vals in self.pending_proc.items()]
+            route_rows = [(*key, *vals) for key, vals in self.pending_route.items()]
+            try:
+                storage.write_batch(self._db(), proc_rows, route_rows)
+            except sqlite3.Error as e:
+                self._reset_db()
+                with self.lock:
+                    first_error = self.status["last_write_error"] is None
+                    self.status["last_write_error"] = f"{type(e).__name__}: {e}"
+                    self.status["pending_rows"] = len(self.pending_proc)
+                if first_error:
+                    logger.warning("写入数据库失败，数据已保留待重试：%s", e)
+                return False
+            self.pending_proc.clear()
+            self.pending_route.clear()
             with self.lock:
-                first_error = self.status["last_write_error"] is None
-                self.status["last_write_error"] = f"{type(e).__name__}: {e}"
-                self.status["pending_rows"] = len(self.pending_proc)
-            if first_error:
-                logger.warning("写入数据库失败，数据已保留待重试：%s", e)
-            return False
-        self.pending_proc.clear()
-        self.pending_route.clear()
-        with self.lock:
-            if self.status["last_write_error"] is not None:
-                logger.info("数据库写入已恢复")
-            self.status["last_write_error"] = None
-            self.status["pending_rows"] = 0
-        return True
+                if self.status["last_write_error"] is not None:
+                    logger.info("数据库写入已恢复")
+                self.status["last_write_error"] = None
+                self.status["pending_rows"] = 0
+            return True
 
     def _backfill_routes(self, date_str: str, seed_proc_routes) -> None:
-        try:
-            storage.backfill_initial_routes(self._db(), date_str, seed_proc_routes)
-        except sqlite3.Error:
-            logger.warning("回填今日代理/直连拆分失败", exc_info=True)
-            self._reset_db()
+        with self._db_lock:
+            try:
+                storage.backfill_initial_routes(self._db(), date_str, seed_proc_routes)
+            except sqlite3.Error:
+                logger.warning("回填今日代理/直连拆分失败", exc_info=True)
+                self._reset_db()
 
     def maybe_prune(self) -> None:
         today = datetime.now().date()
         if self._last_prune_day == today:
             return
         self._last_prune_day = today
-        try:
-            removed = storage.prune(self._db(), today, nm_config.HOURLY_RETENTION_DAYS, nm_config.RETENTION_DAYS)
-            if removed:
-                logger.info("已按保留策略清理 %d 行历史数据", removed)
-        except sqlite3.Error:
-            logger.warning("清理历史数据失败", exc_info=True)
-            self._reset_db()
+        with self._db_lock:
+            try:
+                removed = storage.prune(self._db(), today, nm_config.HOURLY_RETENTION_DAYS, nm_config.RETENTION_DAYS)
+                if removed:
+                    logger.info("已按保留策略清理 %d 行历史数据", removed)
+            except sqlite3.Error:
+                logger.warning("清理历史数据失败", exc_info=True)
+                self._reset_db()

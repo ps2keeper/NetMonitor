@@ -9,6 +9,10 @@ import os
 import re
 import shutil
 import sys
+import threading
+import time
+
+_CFG_LOCK = threading.RLock()
 
 IS_WINDOWS = os.name == "nt"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -57,17 +61,23 @@ LEGACY_DB_FILES = (
 ) + (os.path.join(APP_DIR, "traffic_history.db"),)
 
 
-def resolve_db_file() -> str:
-    explicit = os.environ.get("DB_FILE")
-    if explicit:
-        return explicit
-    for legacy in LEGACY_DB_FILES:
-        if os.path.isfile(legacy):
-            return legacy
+def default_db_file() -> str:
     return os.path.join(DATA_DIR, "traffic_history.db")
 
 
-DB_FILE = resolve_db_file()
+def _read_config_file_raw(path: str) -> dict:
+    for _ in range(5):
+        if not os.path.isfile(path):
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            time.sleep(0.03)
+    return {}
+
+
 CONFIG_FILE = os.path.join(DATA_DIR, "mini_config.json")
 LEGACY_CONFIG_FILE = os.path.join(APP_DIR, "mini_config.json")
 MONITOR_LOG = os.path.join(DATA_DIR, "monitor.log")
@@ -75,13 +85,32 @@ WIDGET_LOG = os.path.join(DATA_DIR, "mini_widget.log")
 MONITOR_PID = os.path.join(DATA_DIR, "monitor.pid")
 WIDGET_PID = os.path.join(DATA_DIR, "mini_widget.pid")
 
+
+def resolve_db_file() -> str:
+    explicit = os.environ.get("DB_FILE")
+    if explicit:
+        return explicit
+    cfg_data = _read_config_file_raw(CONFIG_FILE)
+    if not cfg_data and not os.environ.get("NETMONITOR_DATA_DIR") and not os.path.exists(CONFIG_FILE):
+        cfg_data = _read_config_file_raw(LEGACY_CONFIG_FILE)
+    cfg_db = str(cfg_data.get("db_file") or "").strip()
+    if cfg_db:
+        return os.path.abspath(os.path.expanduser(os.path.expandvars(cfg_db)))
+    for legacy in LEGACY_DB_FILES:
+        if os.path.isfile(legacy):
+            return legacy
+    return default_db_file()
+
+
+DB_FILE = resolve_db_file()
+
 THEMES = ("dark", "light", "morandi", "warm", "ocean", "cyber")
 
 
 def ensure_data_dir() -> None:
     os.makedirs(DATA_DIR, exist_ok=True)
-    # 把旧版本放在程序目录下的悬浮窗配置迁移到数据目录（只复制一次）
-    if os.path.isfile(LEGACY_CONFIG_FILE) and not os.path.exists(CONFIG_FILE):
+    # 把旧版本放在程序目录下的悬浮窗配置迁移到数据目录（仅默认数据目录且只复制一次）
+    if not os.environ.get("NETMONITOR_DATA_DIR") and os.path.isfile(LEGACY_CONFIG_FILE) and not os.path.exists(CONFIG_FILE):
         try:
             shutil.copy2(LEGACY_CONFIG_FILE, CONFIG_FILE)
         except OSError:
@@ -89,20 +118,32 @@ def ensure_data_dir() -> None:
 
 
 def load_json_config() -> dict:
-    try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    with _CFG_LOCK:
+        ensure_data_dir()
+        return _read_config_file_raw(CONFIG_FILE)
 
 
 def save_json_config(data: dict) -> None:
-    ensure_data_dir()
-    tmp = CONFIG_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, CONFIG_FILE)
+    with _CFG_LOCK:
+        ensure_data_dir()
+        tmp = f"{CONFIG_FILE}.tmp_{os.getpid()}_{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, CONFIG_FILE)
+
+
+def update_json_config(updates: dict) -> dict:
+    """线程安全、原子性地局部更新配置文件，避免并发覆盖其他模块字段。"""
+    with _CFG_LOCK:
+        cfg = load_json_config()
+        cfg.update(updates)
+        save_json_config(cfg)
+        return cfg
 
 
 def dashboard_url(theme: str | None = None) -> str:

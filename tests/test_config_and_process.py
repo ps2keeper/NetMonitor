@@ -42,6 +42,18 @@ class DataLocationTest(unittest.TestCase):
             with mock.patch.object(nm_config, "LEGACY_DB_FILES", (legacy,)):
                 self.assertEqual(nm_config.resolve_db_file(), legacy)
 
+    def test_configured_db_file_is_used_when_env_not_set(self):
+        custom = os.path.join(tempfile.mkdtemp(), "custom_history.db")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("DB_FILE", None)
+            nm_config.update_json_config({"db_file": custom})
+            try:
+                self.assertEqual(os.path.normcase(nm_config.resolve_db_file()), os.path.normcase(os.path.abspath(custom)))
+            finally:
+                cfg = nm_config.load_json_config()
+                cfg.pop("db_file", None)
+                nm_config.save_json_config(cfg)
+
 
 class ClashDetectionTest(unittest.TestCase):
     def setUp(self):

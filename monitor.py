@@ -86,19 +86,28 @@ def cleanup(days: int) -> int:
     return 0
 
 
-def run_service(show_console: bool) -> int:
+def run_service(show_console: bool, auto_launch_widget: bool = False) -> int:
     from collector import TrafficCollector
-    from web import ThreadedServer
+    from web import ThreadedServer, launch_widget
 
     if not show_console and os.environ.get("HIDE_CONSOLE", "1") == "1":
         nm_windows.hide_console_window()
     setup_logging(show_console)
 
-    collector = TrafficCollector(nm_config.DB_FILE)
+    want_widget = auto_launch_widget and bool(nm_config.load_json_config().get("launch_with_widget", True))
+    db_file = nm_config.resolve_db_file()
+    nm_config.DB_FILE = db_file
+
+    collector = TrafficCollector(db_file)
     try:
-        server = ThreadedServer(("127.0.0.1", nm_config.WEB_PORT), collector, nm_config.DB_FILE)
+        server = ThreadedServer(("127.0.0.1", nm_config.WEB_PORT), collector, db_file)
     except OSError as e:
         if _port_in_use(e):
+            if want_widget:
+                try:
+                    launch_widget(no_detail=True)
+                except OSError:
+                    pass
             print(f"[提示] 端口 {nm_config.WEB_PORT} 已被占用，NetMonitor 可能已经在运行：{nm_config.dashboard_url()}")
             return 0
         logger.exception("无法启动 Web 服务")
@@ -106,22 +115,31 @@ def run_service(show_console: bool) -> int:
         return 1
 
     try:
-        storage.init_db(nm_config.DB_FILE)
+        db_parent = os.path.dirname(os.path.abspath(db_file))
+        if db_parent:
+            os.makedirs(db_parent, exist_ok=True)
+        storage.init_db(db_file)
     except Exception as e:
-        logger.exception("无法打开数据库 %s", nm_config.DB_FILE)
+        logger.exception("无法打开数据库 %s", db_file)
         server.server_close()
         nm_windows.show_error(
-            f"NetMonitor 无法打开数据库：\n{nm_config.DB_FILE}\n\n{e}\n\n"
-            "可通过环境变量 DB_FILE 指定其他位置。")
+            f"NetMonitor 无法打开数据库：\n{db_file}\n\n{e}\n\n"
+            "可通过环境变量 DB_FILE 或在设置页指定其他位置。")
         return 1
 
     collector.start()
     nm_windows.write_pid(nm_config.MONITOR_PID)
-    logger.info("NetMonitor 已启动：%s（数据库 %s）", nm_config.dashboard_url(), nm_config.DB_FILE)
+    if want_widget:
+        try:
+            launch_widget(no_detail=True)
+            logger.info("已按启动偏好静默拉起桌面胶囊悬浮窗")
+        except OSError:
+            logger.warning("按启动偏好拉起桌面悬浮窗失败", exc_info=True)
+    logger.info("NetMonitor 已启动：%s（数据库 %s）", nm_config.dashboard_url(), db_file)
     print("=====================================================")
     print("  NetMonitor 流量监控服务已运行!")
     print(f"  Web 仪表盘访问地址: {nm_config.dashboard_url()}")
-    print(f"  数据库: {nm_config.DB_FILE}")
+    print(f"  数据库: {db_file}")
     print("=====================================================")
     try:
         server.serve_forever()
@@ -146,6 +164,8 @@ def main(argv=None) -> int:
     group.add_argument("--no-autostart", action="store_true", help="取消开机自启")
     group.add_argument("--cleanup", type=int, metavar="DAYS", help="删除 DAYS 天前的数据并压缩数据库")
     parser.add_argument("--show", action="store_true", help="保留控制台窗口与日志输出")
+    parser.add_argument("--from-autostart", action="store_true", help="由 Windows 开机自启脚本调用")
+    parser.add_argument("--from-launcher", action="store_true", help="由桌面启动脚本调用")
     args = parser.parse_args(argv)
 
     if args.stop:
@@ -175,7 +195,7 @@ def main(argv=None) -> int:
         return 0
     if args.cleanup is not None:
         return cleanup(args.cleanup)
-    return run_service(args.show)
+    return run_service(args.show, auto_launch_widget=(args.from_autostart or args.from_launcher))
 
 
 if __name__ == "__main__":
