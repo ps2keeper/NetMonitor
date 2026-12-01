@@ -127,5 +127,50 @@ class QueryTest(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM daily_traffic").fetchone()[0], 1)
 
 
+class StorageMigrationAndVacuumTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def test_hot_migrate_copies_rows_and_preserves_target_when_source_empty(self):
+        src_db = os.path.join(self.tmp, "src.db")
+        dst_dir = os.path.join(self.tmp, "moved")
+        storage.init_db(src_db)
+        conn = storage.connect(src_db)
+        storage.write_batch(conn, [row("2026-12-01", "10", "app.exe", "a.test", 500)], [])
+        conn.close()
+
+        # 传入文件夹路径（含尾部路径分隔符）时自动创建目录并补齐 traffic_history.db
+        res = storage.migrate_or_switch_db(src_db, dst_dir + os.sep, migrate=True)
+        self.assertEqual(res["status"], "ok")
+        self.assertTrue(res["migrated"])
+        dst_db = os.path.join(dst_dir, "traffic_history.db")
+        self.assertEqual(os.path.normcase(res["db_file"]), os.path.normcase(dst_db))
+        check_conn = storage.connect(dst_db)
+        try:
+            self.assertEqual(storage.totals(check_conn)[0], 500)
+        finally:
+            check_conn.close()
+
+        # 空源库迁向已有数据的目标库时触发防覆盖保护
+        empty_db = os.path.join(self.tmp, "empty.db")
+        storage.init_db(empty_db)
+        res2 = storage.migrate_or_switch_db(empty_db, dst_db, migrate=True)
+        self.assertTrue(res2["preserved_existing"])
+        self.assertFalse(res2["migrated"])
+        check_conn2 = storage.connect(dst_db)
+        try:
+            self.assertEqual(storage.totals(check_conn2)[0], 500)
+        finally:
+            check_conn2.close()
+
+    def test_vacuum_db_reports_sizes(self):
+        db = os.path.join(self.tmp, "vac.db")
+        storage.init_db(db)
+        res = storage.vacuum_db(db)
+        self.assertEqual(res["status"], "ok")
+        self.assertGreaterEqual(res["after_bytes"], 0)
+        self.assertGreaterEqual(res["saved_bytes"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

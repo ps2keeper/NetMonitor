@@ -13,6 +13,5 @@ Else
     pythonwExe = "pythonw"
 End If
 
-' Windows startup: launch the monitor service and the mini widget silently (no console window)
-ws.Run pythonwExe & " """ & currentDir & "\monitor.py""", 0, False
-ws.Run pythonwExe & " """ & currentDir & "\mini_widget.py""", 0, False
+' Windows startup: launch the monitor service silently (auto-launches mini widget if launch_with_widget is enabled)
+ws.Run pythonwExe & " """ & currentDir & "\monitor.py"" --from-autostart", 0, False

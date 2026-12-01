@@ -140,7 +140,7 @@ def _stop_legacy_windows(scripts) -> list[int]:
 $targets = $env:NM_SCRIPTS.ToLower() -split '\|'
 $self = [int]$env:NM_SELF
 Get-CimInstance Win32_Process |
-  Where-Object { $_.Name -match '^pythonw?\.exe$' -and $_.ProcessId -ne $self -and $_.CommandLine } |
+  Where-Object { $_.Name -match '^pythonw?[0-9.]*\.exe$' -and $_.ProcessId -ne $self -and $_.CommandLine } |
   ForEach-Object {
     $p = $_
     $cl = $p.CommandLine.ToLower()
@@ -285,3 +285,50 @@ def disable_autostart() -> bool:
         os.remove(path)
         return True
     return False
+
+
+def get_autostart_info() -> dict:
+    """获取当前开机自启状态及启动时是否自动显示悬浮窗的偏好。"""
+    lnk_path = autostart_path() if nm_config.IS_WINDOWS else ""
+    enabled = bool(lnk_path and os.path.exists(lnk_path))
+    cfg = nm_config.load_json_config()
+    launch_with_widget = bool(cfg.get("launch_with_widget", True))
+    return {
+        "autostart_enabled": enabled,
+        "launch_with_widget": launch_with_widget,
+        "shortcut_path": lnk_path,
+        "supported": nm_config.IS_WINDOWS,
+    }
+
+
+def set_autostart_config(autostart_enabled=None, launch_with_widget=None) -> dict:
+    """更新开机自启项与“启动时显示悬浮窗”偏好。"""
+    msgs = []
+    if autostart_enabled is not None:
+        want_auto = bool(autostart_enabled)
+        if want_auto:
+            if not nm_config.IS_WINDOWS:
+                raise OSError("开机自启功能仅支持 Windows 系统")
+            enable_autostart()
+            msgs.append("已开启 Windows 开机自动启动")
+        else:
+            disable_autostart()
+            msgs.append("已关闭 Windows 开机自动启动")
+    if launch_with_widget is not None:
+        want_widget = bool(launch_with_widget)
+        nm_config.update_json_config({"launch_with_widget": want_widget})
+        msgs.append("启动时同步显示桌面悬浮窗" if want_widget else "启动时仅后台静默运行（不显示悬浮窗）")
+    info = get_autostart_info()
+    info["status"] = "ok"
+    info["message"] = "；".join(msgs) if msgs else "启动配置未变更"
+    return info
+
+
+def open_path_in_explorer(path: str) -> None:
+    """在系统文件管理器中打开或定位指定文件路径。"""
+    abs_path = os.path.abspath(path)
+    if nm_config.IS_WINDOWS:
+        if os.path.exists(abs_path):
+            subprocess.Popen(["explorer.exe", f"/select,{abs_path}"])
+        else:
+            subprocess.Popen(["explorer.exe", os.path.dirname(abs_path)])

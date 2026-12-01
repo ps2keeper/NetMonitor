@@ -988,6 +988,155 @@
             color: var(--text-faint);
             border: 1px solid var(--border-subtle);
         }
+
+        /* 系统启动与本地存储设置弹窗 */
+        .modal-backdrop {
+            position: fixed;
+            inset: 0;
+            background: rgba(2, 6, 23, 0.65);
+            backdrop-filter: blur(4px);
+            display: none;
+            align-items: center;
+            justify-content: center;
+            z-index: 999;
+            padding: 20px;
+        }
+        .modal-backdrop.open { display: flex; }
+        .modal-card {
+            width: 100%;
+            max-width: 580px;
+            background: var(--surface-card);
+            border: 1px solid var(--border-card);
+            border-radius: 14px;
+            box-shadow: var(--shadow-dropdown);
+            overflow: hidden;
+        }
+        .modal-header {
+            padding: 16px 22px;
+            border-bottom: 1px solid var(--border-subtle);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .modal-title { font-size: 15px; font-weight: 700; color: var(--text-main); }
+        .modal-close {
+            background: transparent;
+            border: none;
+            color: var(--text-muted);
+            font-size: 20px;
+            cursor: pointer;
+            padding: 2px 6px;
+            border-radius: 6px;
+        }
+        .modal-close:hover { background: var(--surface-elevated); color: var(--text-main); }
+        .modal-body { padding: 18px 22px; display: flex; flex-direction: column; gap: 14px; }
+        .storage-meta-box {
+            background: var(--surface-subtle);
+            border: 1px solid var(--border-subtle);
+            border-radius: 10px;
+            padding: 12px 14px;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+        .storage-meta-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 12.5px; }
+        .storage-path-code {
+            font-family: ui-monospace, Consolas, monospace;
+            font-size: 12.5px;
+            color: var(--brand);
+            word-break: break-all;
+        }
+        .form-label { font-size: 12.5px; font-weight: 600; color: var(--text-sub); margin-bottom: 6px; display: block; }
+        .storage-input {
+            width: 100%;
+            background: var(--surface-input);
+            border: 1px solid var(--border-card);
+            color: var(--text-main);
+            border-radius: 8px;
+            padding: 9px 12px;
+            font-size: 13px;
+            font-family: ui-monospace, Consolas, monospace;
+            outline: none;
+        }
+        .storage-input:focus { border-color: var(--border-focus); box-shadow: 0 0 0 3px var(--brand-tint); }
+        .radio-stack { display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; color: var(--text-sub); }
+        .radio-stack label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+        .modal-divider { height: 1px; background: var(--border-subtle); margin: 2px 0; }
+        .startup-section-title { font-size: 13px; font-weight: 600; color: var(--text-main); margin-bottom: 6px; }
+        .startup-toggle-list {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            background: var(--surface-subtle);
+            border: 1px solid var(--border-subtle);
+            border-radius: 10px;
+            padding: 12px 14px;
+        }
+        .startup-toggle-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 14px;
+            cursor: pointer;
+        }
+        .startup-toggle-info { display: flex; flex-direction: column; gap: 2px; }
+        .startup-toggle-name { font-size: 12.5px; font-weight: 600; color: var(--text-main); }
+        .startup-toggle-desc { font-size: 11.5px; color: var(--text-muted); }
+        .startup-switch {
+            position: relative;
+            display: inline-block;
+            width: 40px;
+            height: 22px;
+            flex-shrink: 0;
+        }
+        .startup-switch input { opacity: 0; width: 0; height: 0; }
+        .startup-slider {
+            position: absolute;
+            inset: 0;
+            background: var(--border-card);
+            border-radius: 999px;
+            transition: background 0.2s ease;
+        }
+        .startup-slider::before {
+            content: "";
+            position: absolute;
+            width: 16px;
+            height: 16px;
+            left: 3px;
+            top: 3px;
+            background: #ffffff;
+            border-radius: 50%;
+            transition: transform 0.2s ease;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+        }
+        .startup-switch input:checked + .startup-slider { background: var(--brand); }
+        .startup-switch input:checked + .startup-slider::before { transform: translateX(18px); }
+        .startup-switch input:disabled + .startup-slider { opacity: 0.55; cursor: not-allowed; }
+        .modal-msg { font-size: 12.5px; padding: 9px 12px; border-radius: 8px; display: none; }
+        .modal-msg.ok { display: block; background: var(--down-tint); color: var(--down); border: 1px solid var(--down-border); }
+        .modal-msg.err { display: block; background: var(--danger-tint); color: var(--danger); border: 1px solid var(--danger-border); }
+        .modal-footer {
+            padding: 14px 22px;
+            border-top: 1px solid var(--border-subtle);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+        .btn-primary-solid {
+            background: var(--brand);
+            color: #ffffff;
+            border: none;
+            padding: 7px 16px;
+            border-radius: 8px;
+            font-size: 12.5px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: opacity 0.15s ease;
+        }
+        .btn-primary-solid:hover { opacity: 0.9; }
+        .btn-primary-solid:disabled { opacity: 0.5; cursor: not-allowed; }
     </style>
 </head>
 <body>
@@ -1037,6 +1186,14 @@
                     <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"></path>
                 </svg>
                 <span>立即刷新</span>
+            </button>
+            <button class="btn-ghost" onclick="openStorageModal()" title="配置开机自启、悬浮窗启动偏好与本地数据库存储路径">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
+                    <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path>
+                    <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
+                </svg>
+                <span>系统与存储设置</span>
             </button>
             <button class="btn-ghost" onclick="launchMiniWidget()" title="在桌面最前端唤起极简 Mini 悬浮窗">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1394,6 +1551,74 @@
             </table>
         </div>
     </section>
+
+    <!-- 系统启动与本地存储设置弹窗 -->
+    <div class="modal-backdrop" id="storage-modal" onclick="if(event.target===this) closeStorageModal()">
+        <div class="modal-card">
+            <div class="modal-header">
+                <div class="modal-title">系统启动与本地存储设置</div>
+                <button class="modal-close" onclick="closeStorageModal()">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div>
+                    <div class="startup-section-title">开机自启与悬浮窗偏好</div>
+                    <div class="startup-toggle-list">
+                        <label class="startup-toggle-row">
+                            <span class="startup-toggle-info">
+                                <span class="startup-toggle-name">Windows 开机自动启动</span>
+                                <span class="startup-toggle-desc">登录系统后在后台自动静默运行流量监控服务</span>
+                            </span>
+                            <span class="startup-switch">
+                                <input type="checkbox" id="st-autostart-enabled" onchange="onAutostartToggleChange('autostart_enabled', this)">
+                                <span class="startup-slider"></span>
+                            </span>
+                        </label>
+                        <label class="startup-toggle-row">
+                            <span class="startup-toggle-info">
+                                <span class="startup-toggle-name">启动时同时显示桌面悬浮窗</span>
+                                <span class="startup-toggle-desc">开机自启或启动监控服务时自动显示极简胶囊悬浮窗（关闭后仅后台静默记录）</span>
+                            </span>
+                            <span class="startup-switch">
+                                <input type="checkbox" id="st-launch-widget" checked onchange="onAutostartToggleChange('launch_with_widget', this)">
+                                <span class="startup-slider"></span>
+                            </span>
+                        </label>
+                    </div>
+                </div>
+                <div class="modal-divider"></div>
+                <div class="storage-meta-box">
+                    <div class="storage-meta-row">
+                        <span style="color:var(--text-muted);">当前数据库文件</span>
+                        <button class="btn-action-table" onclick="openStorageDir()">打开所在目录</button>
+                    </div>
+                    <div class="storage-path-code" id="st-current-path">加载中...</div>
+                    <div class="storage-meta-row" style="margin-top:4px;">
+                        <span style="color:var(--text-muted);">当前文件体积</span>
+                        <strong class="tabular" id="st-current-size" style="color:var(--text-main);">-</strong>
+                    </div>
+                </div>
+                <div>
+                    <label class="form-label" for="st-path-input">新的存储文件路径（支持输入文件夹或具体 .db 文件路径）</label>
+                    <input type="text" class="storage-input" id="st-path-input" placeholder="例如：D:\NetMonitorData\traffic_history.db">
+                </div>
+                <div class="radio-stack">
+                    <label><input type="radio" name="st-mode" value="migrate" checked> 迁移现有历史数据到新路径（推荐，SQLite 在线无损备份）</label>
+                    <label><input type="radio" name="st-mode" value="switch"> 仅切换路径（直接读取目标位置已有数据库，不存在则新建）</label>
+                </div>
+                <div class="modal-msg" id="st-msg"></div>
+            </div>
+            <div class="modal-footer">
+                <div style="display:flex; gap:8px;">
+                    <button class="btn-ghost" onclick="resetDefaultStoragePath()">恢复默认</button>
+                    <button class="btn-ghost" id="btn-vacuum" onclick="runDbVacuum()">压缩优化数据库</button>
+                </div>
+                <div style="display:flex; gap:8px;">
+                    <button class="btn-ghost" onclick="closeStorageModal()">取消</button>
+                    <button class="btn-primary-solid" id="btn-save-storage" onclick="saveStoragePath()">保存并热切换</button>
+                </div>
+            </div>
+        </div>
+    </div>
 
     <script>
         let currentDateFilter = 'today';
@@ -2053,6 +2278,118 @@
                     </tr>
                 `;
             }).join('');
+        }
+
+        // 系统启动与本地存储路径设置弹窗
+        let _defaultStoragePath = '';
+        function showStorageMsg(text, isErr = false) {
+            const el = document.getElementById('st-msg');
+            if (!el) return;
+            el.className = 'modal-msg ' + (isErr ? 'err' : 'ok');
+            el.innerText = text;
+        }
+        async function openStorageModal() {
+            const modal = document.getElementById('storage-modal');
+            const msg = document.getElementById('st-msg');
+            if (msg) msg.className = 'modal-msg';
+            modal.classList.add('open');
+            try {
+                const res = await fetch('/api/config/storage');
+                const info = await res.json();
+                _defaultStoragePath = info.default_db_file || '';
+                document.getElementById('st-current-path').innerText = info.db_file || '-';
+                document.getElementById('st-current-size').innerText = formatBytes(info.size_bytes || 0);
+                document.getElementById('st-path-input').value = info.db_file || '';
+                if (info.autostart) {
+                    const cbAuto = document.getElementById('st-autostart-enabled');
+                    const cbWidget = document.getElementById('st-launch-widget');
+                    if (cbAuto) cbAuto.checked = Boolean(info.autostart.autostart_enabled);
+                    if (cbWidget) cbWidget.checked = Boolean(info.autostart.launch_with_widget);
+                }
+            } catch (e) {
+                showStorageMsg('读取系统配置失败: ' + e, true);
+            }
+        }
+        function closeStorageModal() {
+            document.getElementById('storage-modal').classList.remove('open');
+        }
+        function resetDefaultStoragePath() {
+            if (_defaultStoragePath) {
+                document.getElementById('st-path-input').value = _defaultStoragePath;
+            }
+        }
+        async function openStorageDir() {
+            try { await apiPost('/api/config/open_dir', {}); } catch (e) {}
+        }
+        async function onAutostartToggleChange(field, checkboxEl) {
+            const targetVal = Boolean(checkboxEl.checked);
+            checkboxEl.disabled = true;
+            try {
+                const payload = {};
+                payload[field] = targetVal;
+                const res = await apiPost('/api/config/autostart', payload);
+                const d = await res.json();
+                if (res.ok && d.status === 'ok') {
+                    const cbAuto = document.getElementById('st-autostart-enabled');
+                    const cbWidget = document.getElementById('st-launch-widget');
+                    if (cbAuto) cbAuto.checked = Boolean(d.autostart_enabled);
+                    if (cbWidget) cbWidget.checked = Boolean(d.launch_with_widget);
+                    showStorageMsg(d.message || '启动设置已保存');
+                } else {
+                    checkboxEl.checked = !targetVal;
+                    showStorageMsg(d.message || '保存启动设置失败', true);
+                }
+            } catch (e) {
+                checkboxEl.checked = !targetVal;
+                showStorageMsg('请求失败: ' + e, true);
+            } finally {
+                checkboxEl.disabled = false;
+            }
+        }
+        async function saveStoragePath() {
+            const btn = document.getElementById('btn-save-storage');
+            const target = document.getElementById('st-path-input').value.trim();
+            const mode = document.querySelector('input[name="st-mode"]:checked')?.value || 'migrate';
+            if (!target) { showStorageMsg('请输入有效的本地存储文件路径', true); return; }
+            btn.disabled = true;
+            btn.innerText = '正在应用...';
+            try {
+                const res = await apiPost('/api/config/storage', { db_file: target, migrate: mode === 'migrate' });
+                const d = await res.json();
+                if (res.ok && d.status === 'ok') {
+                    document.getElementById('st-current-path').innerText = d.db_file;
+                    document.getElementById('st-current-size').innerText = formatBytes(d.size_bytes || 0);
+                    showStorageMsg(d.message || '存储路径切换成功');
+                    fetchData(true);
+                } else {
+                    showStorageMsg(d.message || '切换失败', true);
+                }
+            } catch (e) {
+                showStorageMsg('请求失败: ' + e, true);
+            } finally {
+                btn.disabled = false;
+                btn.innerText = '保存并热切换';
+            }
+        }
+        async function runDbVacuum() {
+            const btn = document.getElementById('btn-vacuum');
+            btn.disabled = true;
+            btn.innerText = '压缩中...';
+            try {
+                const res = await apiPost('/api/db/vacuum', {});
+                const d = await res.json();
+                if (res.ok && d.status === 'ok') {
+                    document.getElementById('st-current-size').innerText = formatBytes(d.after_bytes || 0);
+                    showStorageMsg(`优化完成：${formatBytes(d.before_bytes)} → ${formatBytes(d.after_bytes)}（释放 ${formatBytes(d.saved_bytes)}）`);
+                } else {
+                    showStorageMsg(d.message || '压缩失败', true);
+                }
+            } catch (e) {
+                showStorageMsg('压缩请求异常: ' + e, true);
+            } finally {
+                btn.disabled = false;
+                btn.innerText = '压缩优化数据库';
+            }
         }
 
         // 唤起桌面 Mini 悬浮窗

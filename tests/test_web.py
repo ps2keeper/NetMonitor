@@ -101,6 +101,54 @@ class WebSecurityTest(unittest.TestCase):
     def test_unknown_path_is_404(self):
         self.assertEqual(self.request("GET", "/etc/passwd")[0].status, 404)
 
+    def test_config_storage_and_autostart_endpoints_enforce_csrf_and_persist(self):
+        # GET 读取配置
+        resp, data = self.request("GET", "/api/config/storage")
+        self.assertEqual(resp.status, 200)
+        stg = json.loads(data)
+        self.assertIn("db_file", stg)
+        self.assertIn("autostart", stg)
+
+        resp, data = self.request("GET", "/api/config/autostart")
+        self.assertEqual(resp.status, 200)
+        self.assertIn("launch_with_widget", json.loads(data))
+
+        # 缺少 X-NetMonitor 头的写请求必须被 403 拒绝
+        plain = {"Content-Type": "application/json"}
+        self.assertEqual(self.request("POST", "/api/config/autostart", plain, json.dumps({"launch_with_widget": False}))[0].status, 403)
+        self.assertEqual(self.request("POST", "/api/config/storage", plain, json.dumps({"db_file": self.db}))[0].status, 403)
+        self.assertEqual(self.request("POST", "/api/db/vacuum", plain, "{}")[0].status, 403)
+
+        # 合法同源 POST 更新 launch_with_widget 并持久化
+        headers = {"Content-Type": "application/json", "X-NetMonitor": "1", "Origin": self.origin}
+        resp, data = self.request("POST", "/api/config/autostart", headers, json.dumps({"launch_with_widget": False}))
+        self.assertEqual(resp.status, 200)
+        self.assertFalse(json.loads(data)["launch_with_widget"])
+        self.assertFalse(nm_config.load_json_config()["launch_with_widget"])
+
+        resp, data = self.request("POST", "/api/config/autostart", headers, json.dumps({"launch_with_widget": True}))
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(json.loads(data)["launch_with_widget"])
+
+        # 合法同源 POST 迁移数据库并执行 VACUUM，随后切回原测试库保持测试隔离
+        orig_db = self.server.db_file
+        alt_db = os.path.join(self.tmp, "migrated.db")
+        try:
+            resp, data = self.request("POST", "/api/config/storage", headers, json.dumps({"db_file": alt_db, "migrate": True}))
+            self.assertEqual(resp.status, 200)
+            payload = json.loads(data)
+            self.assertTrue(payload["migrated"])
+            self.assertEqual(os.path.normcase(self.server.db_file), os.path.normcase(alt_db))
+
+            resp, data = self.request("POST", "/api/db/vacuum", headers, "{}")
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(json.loads(data)["status"], "ok")
+        finally:
+            self.server.db_file = orig_db
+            cfg = nm_config.load_json_config()
+            cfg.pop("db_file", None)
+            nm_config.save_json_config(cfg)
+
 
 class DashboardTemplateTest(unittest.TestCase):
     """看板脚本中来自数据的字段必须经过 esc()。"""

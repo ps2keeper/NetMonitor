@@ -21,6 +21,7 @@ import urllib.parse
 from datetime import datetime, timedelta
 
 import nm_config
+import nm_windows
 import storage
 
 logger = logging.getLogger("netmonitor.web")
@@ -29,7 +30,7 @@ CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 
        "img-src 'self' data:; connect-src 'self'; font-src 'self' data:; "
        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 CSRF_HEADER = "X-NetMonitor"
-MAX_BODY = 4096
+MAX_BODY = 16384
 
 
 def _read_static(name: str) -> bytes:
@@ -55,6 +56,10 @@ class TTLCache:
             if len(self._items) > 256:
                 self._items.clear()
             self._items[key] = (time.time() + ttl, value)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
 
 
 class ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -164,7 +169,20 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
         self._send(200, self.server.favicon, "image/svg+xml; charset=utf-8", cache="public, max-age=86400")
 
     def get_health(self, query):
-        self.send_json({"status": "ok", "collector": self.server.collector.status_snapshot()["state"]})
+        self.send_json({
+            "status": "ok",
+            "pid": os.getpid(),
+            "collector": self.server.collector.status_snapshot()["state"],
+            "storage": storage.get_storage_info(self.server.db_file),
+        })
+
+    def get_storage_config(self, query):
+        info = storage.get_storage_info(self.server.db_file)
+        info["autostart"] = nm_windows.get_autostart_info()
+        self.send_json(info)
+
+    def get_autostart_config(self, query):
+        self.send_json(nm_windows.get_autostart_info())
 
     def get_mini_stats(self, query):
         today = datetime.now().strftime("%Y-%m-%d")
@@ -186,7 +204,12 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
                 conn.close()
             cache.set(("mini", today), cached, 2.0)
         collector = self.server.collector
-        self.send_json({"realtime": collector.realtime_snapshot(), "collector": collector.status_snapshot(), **cached})
+        self.send_json({
+            "realtime": collector.realtime_snapshot(),
+            "collector": collector.status_snapshot(),
+            "storage": storage.get_storage_info(self.server.db_file),
+            **cached,
+        })
 
     def _overview(self, conn, now: datetime) -> dict:
         today = now.strftime("%Y-%m-%d")
@@ -262,13 +285,67 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
         if theme not in nm_config.THEMES:
             return self.send_json({"error": "unknown theme"}, 400)
         try:
-            cfg = nm_config.load_json_config()
-            cfg["theme"] = theme
-            nm_config.save_json_config(cfg)
+            nm_config.update_json_config({"theme": theme})
         except OSError:
             logger.warning("保存主题失败", exc_info=True)
             return self.send_json({"error": "save failed"}, 500)
         self.send_json({"status": "ok"})
+
+    def post_storage_config(self, body):
+        target_path = body.get("db_file", "")
+        migrate = bool(body.get("migrate", True))
+        collector = self.server.collector
+        try:
+            if hasattr(collector, "db_exclusive"):
+                with collector.db_exclusive():
+                    res = storage.migrate_or_switch_db(self.server.db_file, target_path, migrate=migrate)
+                    self.server.db_file = res["db_file"]
+                    nm_config.DB_FILE = res["db_file"]
+                    if hasattr(collector, "switch_db_file"):
+                        collector.switch_db_file(res["db_file"])
+            else:
+                res = storage.migrate_or_switch_db(self.server.db_file, target_path, migrate=migrate)
+                self.server.db_file = res["db_file"]
+                nm_config.DB_FILE = res["db_file"]
+            nm_config.update_json_config({"db_file": res["db_file"]})
+            self.server.cache.clear()
+            res["autostart"] = nm_windows.get_autostart_info()
+            self.send_json(res, 200)
+        except Exception as e:
+            logger.warning("修改存储路径失败: %s", e)
+            self.send_json({"status": "error", "message": str(e)}, 400)
+
+    def post_autostart_config(self, body):
+        try:
+            res = nm_windows.set_autostart_config(
+                autostart_enabled=body.get("autostart_enabled", None),
+                launch_with_widget=body.get("launch_with_widget", None),
+            )
+            self.send_json(res, 200)
+        except Exception as e:
+            logger.warning("修改开机启动配置失败: %s", e)
+            self.send_json({"status": "error", "message": str(e)}, 400)
+
+    def post_db_vacuum(self, body):
+        collector = self.server.collector
+        try:
+            if hasattr(collector, "db_exclusive"):
+                with collector.db_exclusive():
+                    res = storage.vacuum_db(self.server.db_file)
+            else:
+                res = storage.vacuum_db(self.server.db_file)
+            self.server.cache.clear()
+            self.send_json(res, 200)
+        except Exception as e:
+            logger.warning("数据库压缩失败: %s", e)
+            self.send_json({"status": "error", "message": str(e)}, 500)
+
+    def post_open_storage_dir(self, body):
+        try:
+            nm_windows.open_path_in_explorer(self.server.db_file)
+            self.send_json({"status": "ok"})
+        except Exception as e:
+            self.send_json({"status": "error", "message": str(e)}, 500)
 
     def post_mini_launch(self, body):
         try:
@@ -292,11 +369,17 @@ GET_ROUTES = {
     "/api/health": WebHandler.get_health,
     "/api/stats": WebHandler.get_stats,
     "/api/mini/stats": WebHandler.get_mini_stats,
+    "/api/config/storage": WebHandler.get_storage_config,
+    "/api/config/autostart": WebHandler.get_autostart_config,
 }
 POST_ROUTES = {
     "/api/theme": WebHandler.post_theme,
     "/api/mini/launch": WebHandler.post_mini_launch,
     "/api/shutdown": WebHandler.post_shutdown,
+    "/api/config/storage": WebHandler.post_storage_config,
+    "/api/config/autostart": WebHandler.post_autostart_config,
+    "/api/db/vacuum": WebHandler.post_db_vacuum,
+    "/api/config/open_dir": WebHandler.post_open_storage_dir,
 }
 
 
@@ -306,8 +389,11 @@ def pythonw_executable() -> str:
     return candidate if os.path.exists(candidate) else sys.executable
 
 
-def launch_widget() -> None:
+def launch_widget(no_detail: bool = False) -> None:
     if not os.path.exists(nm_config.WIDGET_SCRIPT):
         raise OSError("mini_widget.py not found")
     flags = 0x08000000 if nm_config.IS_WINDOWS else 0  # CREATE_NO_WINDOW
-    subprocess.Popen([pythonw_executable(), nm_config.WIDGET_SCRIPT], cwd=nm_config.APP_DIR, creationflags=flags)
+    cmd = [pythonw_executable(), nm_config.WIDGET_SCRIPT]
+    if no_detail:
+        cmd.append("--no-detail")
+    subprocess.Popen(cmd, cwd=nm_config.APP_DIR, creationflags=flags)

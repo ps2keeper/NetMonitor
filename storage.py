@@ -7,8 +7,12 @@
 """
 from __future__ import annotations
 
+import os
+import shutil
 import sqlite3
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+
+import nm_config
 
 SCHEMA_VERSION = 1
 UNATTRIBUTED = "未归属（短连接）"
@@ -195,6 +199,187 @@ def prune(conn: sqlite3.Connection, today: date, hourly_days: int, daily_days: i
 
 def vacuum(conn: sqlite3.Connection) -> None:
     conn.execute("VACUUM")
+
+
+def _db_file_sizes(db_file: str) -> tuple[bool, int, int]:
+    cur_db = os.path.abspath(db_file)
+    exists = os.path.isfile(cur_db)
+    main_size = 0
+    wal_size = 0
+    if exists:
+        try:
+            main_size = os.path.getsize(cur_db)
+        except OSError:
+            pass
+    for suffix in ("-wal", "-shm"):
+        p = cur_db + suffix
+        if os.path.isfile(p):
+            try:
+                wal_size += os.path.getsize(p)
+            except OSError:
+                pass
+    return exists, main_size, wal_size
+
+
+def get_storage_info(db_file: str) -> dict:
+    """获取当前本地数据库存储路径、体积与运行状态。"""
+    cur_db = os.path.abspath(db_file)
+    exists, db_size, wal_size = _db_file_sizes(cur_db)
+    return {
+        "db_file": cur_db,
+        "default_db_file": os.path.abspath(nm_config.default_db_file()),
+        "db_dir": os.path.dirname(cur_db),
+        "exists": exists,
+        "size_bytes": db_size + wal_size,
+        "main_size_bytes": db_size,
+        "wal_size_bytes": wal_size,
+        "env_override": bool(os.environ.get("DB_FILE", "").strip()),
+        "config_file": nm_config.CONFIG_FILE,
+        "log_file": nm_config.MONITOR_LOG,
+    }
+
+
+def _count_db_rows(db_path: str) -> int:
+    if not os.path.isfile(db_path):
+        return 0
+    conn = None
+    try:
+        conn = connect(db_path, timeout=3.0)
+        total = 0
+        for tbl in ("daily_traffic", "process_traffic"):
+            try:
+                total += int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] or 0)
+            except sqlite3.Error:
+                pass
+        return total
+    except sqlite3.Error:
+        return 0
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def normalize_target_db_path(new_path: str) -> str:
+    """规范化用户输入的存储路径（支持文件夹或具体 .db 文件路径）并校验目录可写。"""
+    raw = str(new_path or "").strip().strip('"').strip("'")
+    if not raw:
+        raise ValueError("存储路径不能为空")
+    expanded = os.path.expanduser(os.path.expandvars(raw))
+    if raw.endswith(("/", "\\")) or os.path.isdir(expanded):
+        target_db = os.path.abspath(os.path.join(expanded, "traffic_history.db"))
+    else:
+        target_db = os.path.abspath(expanded)
+        if not os.path.splitext(target_db)[1]:
+            target_db += ".db"
+
+    target_dir = os.path.dirname(target_db)
+    if not target_dir:
+        raise ValueError("无效的存储路径，未包含目录")
+    os.makedirs(target_dir, exist_ok=True)
+    probe = os.path.join(target_dir, f".netmonitor_write_test_{os.getpid()}")
+    try:
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(probe)
+    except OSError as e:
+        raise ValueError(f"目标目录无写入权限: {target_dir} ({e})")
+    return target_db
+
+
+def migrate_or_switch_db(cur_db: str, new_path: str, migrate: bool = True) -> dict:
+    """热切换本地数据库路径；migrate=True 时通过 SQLite 在线 backup 无损迁移。
+
+    内置空库防覆盖保护：当源库为空而目标位置已有历史数据时，自动保留目标已有库而非覆盖。
+    """
+    cur_abs = os.path.abspath(cur_db)
+    target_db = normalize_target_db_path(new_path)
+    same_path = (os.path.normcase(cur_abs) == os.path.normcase(target_db))
+
+    migrated = False
+    backup_path = None
+    auto_preserved_target = False
+
+    if not same_path and migrate and os.path.isfile(cur_abs):
+        src_rows = _count_db_rows(cur_abs)
+        dst_rows = _count_db_rows(target_db) if os.path.isfile(target_db) else 0
+        if src_rows == 0 and dst_rows > 0:
+            # 防止用新建空白库误覆盖用户目标路径中已有的大量历史数据
+            auto_preserved_target = True
+        else:
+            if os.path.isfile(target_db) and os.path.getsize(target_db) > 0:
+                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                backup_path = f"{target_db}.bak_{ts}"
+                shutil.copy2(target_db, backup_path)
+            src_conn = connect(cur_abs, timeout=15.0)
+            dst_conn = None
+            try:
+                try:
+                    src_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
+                dst_conn = sqlite3.connect(target_db, timeout=15.0)
+                src_conn.backup(dst_conn)
+                dst_conn.commit()
+                migrated = True
+            finally:
+                if dst_conn is not None:
+                    dst_conn.close()
+                src_conn.close()
+
+    init_db(target_db)
+
+    if same_path:
+        msg = "当前已使用该存储路径，已确认配置生效。"
+    elif auto_preserved_target:
+        msg = "检测到目标路径已有历史数据而当前源库为空，已直接保留并切换至目标已有数据库（未覆盖历史记录）。"
+    elif migrated:
+        msg = "已成功在线迁移历史数据并切换至新存储路径！"
+        if backup_path:
+            msg += f"（原目标文件已自动备份为 {os.path.basename(backup_path)}）"
+    else:
+        msg = "已热切换至新存储路径并完成数据库初始化。"
+
+    info = get_storage_info(target_db)
+    info.update({
+        "status": "ok",
+        "migrated": migrated,
+        "same_path": same_path,
+        "backup_path": backup_path,
+        "preserved_existing": auto_preserved_target,
+        "message": msg,
+    })
+    return info
+
+
+def vacuum_db(db_file: str) -> dict:
+    """对数据库执行 WAL 截断与 VACUUM 碎片整理，释放已删空间。"""
+    cur_abs = os.path.abspath(db_file)
+    before_bytes = get_storage_info(cur_abs)["size_bytes"]
+    conn = connect(cur_abs, timeout=30.0)
+    try:
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+        conn.execute("VACUUM")
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+    finally:
+        conn.close()
+    info = get_storage_info(cur_abs)
+    after_bytes = info["size_bytes"]
+    info.update({
+        "status": "ok",
+        "before_bytes": before_bytes,
+        "after_bytes": after_bytes,
+        "saved_bytes": max(before_bytes - after_bytes, 0),
+    })
+    return info
 
 
 # --- 查询 ----------------------------------------------------------------------

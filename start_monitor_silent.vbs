@@ -13,11 +13,8 @@ Else
     pythonwExe = "pythonw"
 End If
 
-' 1. Start monitor in background (completely hidden without console window)
-ws.Run pythonwExe & " """ & currentDir & "\monitor.py""", 0, False
+' 1. Start monitor in background (auto-launches mini widget if launch_with_widget is enabled)
+ws.Run pythonwExe & " """ & currentDir & "\monitor.py"" --from-launcher", 0, False
 
-' 2. Start mini desktop floating widget
-ws.Run pythonwExe & " """ & currentDir & "\mini_widget.py""", 0, False
-
-' 3. Open the dashboard once the server is ready (port comes from WEB_PORT / nm_config)
+' 2. Open the dashboard once the server is ready (port comes from WEB_PORT / nm_config)
 ws.Run pythonwExe & " """ & currentDir & "\monitor.py"" --open", 0, False
