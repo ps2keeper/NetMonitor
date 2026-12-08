@@ -128,5 +128,47 @@ class StopProcessTest(unittest.TestCase):
         self.assertEqual(nm_windows._stop_by_pid_file(self.pid_file(999999), nm_config.MONITOR_SCRIPT), [])
 
 
+class PortFallbackAndRuntimeTest(unittest.TestCase):
+    def tearDown(self):
+        for p in (nm_config.MONITOR_RUNTIME, nm_config.WIDGET_RUNTIME):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+    def test_bind_server_falls_back_on_winerror_10013_and_eacces(self):
+        import errno
+        import monitor
+
+        class FakeServer:
+            def __init__(self, addr, collector, db_file):
+                if addr[1] == 8899:
+                    err = OSError(errno.EACCES, "WinError 10013 simulated")
+                    err.winerror = 10013
+                    raise err
+                if addr[1] == nm_config.WEB_FALLBACK_PORTS[0]:
+                    err = OSError(errno.EADDRINUSE, "busy")
+                    err.winerror = 10048
+                    raise err
+                self.server_address = (addr[0], addr[1] or 19999)
+
+        srv, port = monitor.bind_server(None, "dummy.db", preferred_port=8899, server_cls=FakeServer)
+        self.assertEqual(port, nm_config.WEB_FALLBACK_PORTS[1])
+        self.assertEqual(srv.server_address[1], nm_config.WEB_FALLBACK_PORTS[1])
+
+    def test_runtime_port_state_discovery_and_cleanup(self):
+        self.assertEqual(nm_config.active_web_port(), nm_config.WEB_PORT)
+        self.assertEqual(nm_config.active_ipc_port(), nm_config.IPC_PORT)
+        nm_config.write_runtime_state(nm_config.MONITOR_RUNTIME, {"pid": os.getpid(), "web_port": 18899})
+        nm_config.write_runtime_state(nm_config.WIDGET_RUNTIME, {"pid": os.getpid(), "ipc_port": 18897})
+        self.assertEqual(nm_config.active_web_port(), 18899)
+        self.assertEqual(nm_config.active_ipc_port(), 18897)
+        self.assertTrue(nm_config.dashboard_url("light").startswith("http://127.0.0.1:18899/"))
+        nm_config.remove_runtime_state(nm_config.MONITOR_RUNTIME)
+        nm_config.remove_runtime_state(nm_config.WIDGET_RUNTIME)
+        self.assertEqual(nm_config.active_web_port(), nm_config.WEB_PORT)
+        self.assertEqual(nm_config.active_ipc_port(), nm_config.IPC_PORT)
+
+
 if __name__ == "__main__":
     unittest.main()

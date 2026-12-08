@@ -84,6 +84,11 @@ MONITOR_LOG = os.path.join(DATA_DIR, "monitor.log")
 WIDGET_LOG = os.path.join(DATA_DIR, "mini_widget.log")
 MONITOR_PID = os.path.join(DATA_DIR, "monitor.pid")
 WIDGET_PID = os.path.join(DATA_DIR, "mini_widget.pid")
+MONITOR_RUNTIME = os.path.join(DATA_DIR, "monitor_runtime.json")
+WIDGET_RUNTIME = os.path.join(DATA_DIR, "widget_runtime.json")
+# 避开常见 1024-15000 及 49152-65535 系统动态临时端口段的备用监听端口
+WEB_FALLBACK_PORTS = tuple(range(18899, 18919))
+IPC_FALLBACK_PORTS = tuple(range(18897, 18917))
 
 
 def resolve_db_file() -> str:
@@ -146,8 +151,57 @@ def update_json_config(updates: dict) -> dict:
         return cfg
 
 
-def dashboard_url(theme: str | None = None) -> str:
-    url = f"http://127.0.0.1:{WEB_PORT}/"
+def write_runtime_state(path: str, data: dict) -> None:
+    """原子写入进程运行时端口与 PID 发现文件。"""
+    ensure_data_dir()
+    tmp = f"{path}.tmp_{os.getpid()}_{threading.get_ident()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.flush()
+    os.replace(tmp, path)
+
+
+def read_runtime_state(path: str) -> dict:
+    return _read_config_file_raw(path)
+
+
+def remove_runtime_state(path: str) -> None:
+    """仅当运行时文件记录的 PID 属于当前进程时清理。"""
+    try:
+        state = read_runtime_state(path)
+        if state.get("pid") == os.getpid():
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def active_web_port() -> int:
+    """返回当前实际运行中的 Web 服务端口（未写入运行时文件时回退默认 WEB_PORT）。"""
+    state = read_runtime_state(MONITOR_RUNTIME)
+    try:
+        port = int(state.get("web_port", 0))
+        if 1 <= port <= 65535:
+            return port
+    except (TypeError, ValueError):
+        pass
+    return WEB_PORT
+
+
+def active_ipc_port() -> int:
+    """返回当前实际运行中的悬浮窗 IPC 端口（未写入运行时文件时回退默认 IPC_PORT）。"""
+    state = read_runtime_state(WIDGET_RUNTIME)
+    try:
+        port = int(state.get("ipc_port", 0))
+        if 1 <= port <= 65535:
+            return port
+    except (TypeError, ValueError):
+        pass
+    return IPC_PORT
+
+
+def dashboard_url(theme: str | None = None, port: int | None = None) -> str:
+    actual_port = port if port is not None else active_web_port()
+    url = f"http://127.0.0.1:{actual_port}/"
     if theme in THEMES:
         url += f"?theme={theme}"
     return url

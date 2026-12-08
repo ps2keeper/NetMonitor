@@ -106,23 +106,37 @@ def _terminate(pid: int) -> bool:
 # --- 停止服务 ------------------------------------------------------------------
 
 def request_monitor_shutdown(timeout: float = 2.0) -> bool:
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{nm_config.WEB_PORT}/api/shutdown", data=b"{}", method="POST",
-        headers={"X-NetMonitor": "1", "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8")).get("status") == "stopping"
-    except (OSError, ValueError):
-        return False
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+    ports = []
+    for p in (nm_config.active_web_port(), nm_config.WEB_PORT):
+        if p not in ports:
+            ports.append(p)
+    for port in ports:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/shutdown", data=b"{}", method="POST",
+            headers={"X-NetMonitor": "1", "Content-Type": "application/json"})
+        try:
+            with opener(req, timeout=timeout) as resp:
+                if json.loads(resp.read().decode("utf-8")).get("status") == "stopping":
+                    return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 def send_widget_command(command: bytes, timeout: float = 0.5) -> bool:
-    try:
-        with socket.create_connection(("127.0.0.1", nm_config.IPC_PORT), timeout=timeout) as s:
-            s.sendall(command + b"\n")
-        return True
-    except OSError:
-        return False
+    ports = []
+    for p in (nm_config.active_ipc_port(), nm_config.IPC_PORT):
+        if p not in ports:
+            ports.append(p)
+    for port in ports:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+                s.sendall(command + b"\n")
+            return True
+        except OSError:
+            continue
+    return False
 
 
 def _stop_by_pid_file(pid_file: str, script: str) -> list[int]:

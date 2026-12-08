@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import argparse
 import errno
+import http.client
+import json
 import logging
 import logging.handlers
 import os
 import sys
 import time
-import urllib.request
 import webbrowser
 from datetime import datetime
 
@@ -51,23 +52,89 @@ def _port_in_use(error: OSError) -> bool:
     return getattr(error, "winerror", None) == 10048 or error.errno == errno.EADDRINUSE
 
 
+def _is_bind_conflict(error: OSError) -> bool:
+    """Windows 高权限进程占用或系统保留端口段会报 WinError 10013 (WSAEACCES)，普通占用报 10048。"""
+    winerr = getattr(error, "winerror", None)
+    return winerr in (10048, 10013) or error.errno in (errno.EADDRINUSE, errno.EACCES)
+
+
+def is_monitor_healthy(port: int, timeout: float = 0.8) -> bool:
+    """直连检测指定端口是否运行着健康的 NetMonitor 实例（不经过系统代理）。"""
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        conn.request("GET", "/api/health")
+        resp = conn.getresponse()
+        raw = resp.read()
+        if resp.status != 200:
+            return False
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+        return isinstance(data, dict) and data.get("status") == "ok" and "collector" in data
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def find_running_monitor_port() -> int | None:
+    """检测本机是否已有运行中的 NetMonitor 后台服务，返回其监听端口。"""
+    candidates = []
+    for p in (nm_config.active_web_port(), nm_config.WEB_PORT):
+        if p and p not in candidates:
+            candidates.append(p)
+    for port in candidates:
+        if is_monitor_healthy(port):
+            return port
+    return None
+
+
+def bind_server(collector, db_file: str, preferred_port: int | None = None, server_cls=None):
+    """绑定本地 HTTP 服务；若默认端口因 WinError 10013/10048 不可用，自动顺延至备用端口。"""
+    if server_cls is None:
+        from web import ThreadedServer
+        server_cls = ThreadedServer
+    pref = nm_config.WEB_PORT if preferred_port is None else preferred_port
+    candidates = [pref] + [p for p in nm_config.WEB_FALLBACK_PORTS if p != pref] + [0]
+    last_err = None
+    for port in candidates:
+        try:
+            server = server_cls(("127.0.0.1", port), collector, db_file)
+            actual_port = server.server_address[1]
+            if actual_port != pref:
+                logger.warning(
+                    "默认端口 %d 不可用（可能被系统动态端口段或高权限进程占用），已自动切换至备用端口 %d",
+                    pref, actual_port
+                )
+            return server, actual_port
+        except OSError as e:
+            if _is_bind_conflict(e):
+                last_err = e
+                logger.info("端口 %d 绑定冲突 (%s)，继续尝试备用端口", port, e)
+                continue
+            raise
+    raise last_err or OSError(f"无法找到可用的本地监听端口（首选 {pref}）")
+
+
 def wait_until_ready(timeout: float = 10.0) -> bool:
     deadline = time.time() + timeout
-    url = f"http://127.0.0.1:{nm_config.WEB_PORT}/api/health"
     while time.time() < deadline:
-        try:
-            with urllib.request.urlopen(url, timeout=1):
-                return True
-        except OSError:
-            time.sleep(0.3)
+        if find_running_monitor_port() is not None:
+            return True
+        time.sleep(0.3)
     return False
 
 
 def open_dashboard() -> int:
-    if not wait_until_ready():
-        print(f"NetMonitor 服务尚未就绪：{nm_config.dashboard_url()}")
-    theme = nm_config.load_json_config().get("theme")
-    webbrowser.open(nm_config.dashboard_url(theme))
+    wait_until_ready()
+    port = find_running_monitor_port() or nm_config.active_web_port()
+    url = nm_config.dashboard_url(nm_config.load_json_config().get("theme"), port=port)
+    if not is_monitor_healthy(port, timeout=0.6):
+        print(f"NetMonitor 服务尚未就绪：{url}")
+    webbrowser.open(url)
     return 0
 
 
@@ -88,30 +155,32 @@ def cleanup(days: int) -> int:
 
 def run_service(show_console: bool, auto_launch_widget: bool = False) -> int:
     from collector import TrafficCollector
-    from web import ThreadedServer, launch_widget
+    from web import launch_widget
 
     if not show_console and os.environ.get("HIDE_CONSOLE", "1") == "1":
         nm_windows.hide_console_window()
     setup_logging(show_console)
 
     want_widget = auto_launch_widget and bool(nm_config.load_json_config().get("launch_with_widget", True))
+    existing_port = find_running_monitor_port()
+    if existing_port is not None:
+        if want_widget:
+            try:
+                launch_widget(no_detail=True)
+            except OSError:
+                pass
+        print(f"[提示] NetMonitor 已在端口 {existing_port} 正常运行：{nm_config.dashboard_url(port=existing_port)}")
+        return 0
+
     db_file = nm_config.resolve_db_file()
     nm_config.DB_FILE = db_file
 
     collector = TrafficCollector(db_file)
     try:
-        server = ThreadedServer(("127.0.0.1", nm_config.WEB_PORT), collector, db_file)
+        server, actual_port = bind_server(collector, db_file)
     except OSError as e:
-        if _port_in_use(e):
-            if want_widget:
-                try:
-                    launch_widget(no_detail=True)
-                except OSError:
-                    pass
-            print(f"[提示] 端口 {nm_config.WEB_PORT} 已被占用，NetMonitor 可能已经在运行：{nm_config.dashboard_url()}")
-            return 0
         logger.exception("无法启动 Web 服务")
-        nm_windows.show_error(f"NetMonitor 无法监听端口 {nm_config.WEB_PORT}：{e}")
+        nm_windows.show_error(f"NetMonitor 无法监听端口 {nm_config.WEB_PORT} 及全部备用端口：{e}")
         return 1
 
     try:
@@ -129,16 +198,21 @@ def run_service(show_console: bool, auto_launch_widget: bool = False) -> int:
 
     collector.start()
     nm_windows.write_pid(nm_config.MONITOR_PID)
+    try:
+        nm_config.write_runtime_state(nm_config.MONITOR_RUNTIME, {"pid": os.getpid(), "web_port": actual_port})
+    except OSError:
+        logger.warning("写入运行时端口发现文件失败", exc_info=True)
     if want_widget:
         try:
             launch_widget(no_detail=True)
             logger.info("已按启动偏好静默拉起桌面胶囊悬浮窗")
         except OSError:
             logger.warning("按启动偏好拉起桌面悬浮窗失败", exc_info=True)
-    logger.info("NetMonitor 已启动：%s（数据库 %s）", nm_config.dashboard_url(), db_file)
+    dash_url = nm_config.dashboard_url(port=actual_port)
+    logger.info("NetMonitor 已启动：%s（数据库 %s）", dash_url, db_file)
     print("=====================================================")
     print("  NetMonitor 流量监控服务已运行!")
-    print(f"  Web 仪表盘访问地址: {nm_config.dashboard_url()}")
+    print(f"  Web 仪表盘访问地址: {dash_url}")
     print(f"  数据库: {db_file}")
     print("=====================================================")
     try:
@@ -150,6 +224,7 @@ def run_service(show_console: bool, auto_launch_widget: bool = False) -> int:
         collector.join(timeout=5)
         server.server_close()
         nm_windows.remove_pid(nm_config.MONITOR_PID)
+        nm_config.remove_runtime_state(nm_config.MONITOR_RUNTIME)
         logger.info("NetMonitor 已停止")
     return 0
 

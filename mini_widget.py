@@ -680,9 +680,31 @@ def check_backend_health(host, port, timeout=1.2):
                 pass
 
 
+def get_active_api_endpoints():
+    """动态解析当前后端服务的 (host, port, path) 候选列表（自动追踪端口顺延回退）"""
+    env_mini = os.environ.get("NETMONITOR_MINI_API", "").strip()
+    env_full = os.environ.get("NETMONITOR_API", "").strip()
+    if env_mini or env_full:
+        out = []
+        if env_mini:
+            out.append(parse_api_endpoint(env_mini))
+        if env_full:
+            out.append(parse_api_endpoint(env_full))
+        return tuple(out)
+    ports = []
+    for p in (nm_config.active_web_port(), nm_config.WEB_PORT):
+        if p and p not in ports:
+            ports.append(p)
+    endpoints = []
+    for p in ports:
+        endpoints.append(("127.0.0.1", p, "/api/mini/stats"))
+        endpoints.append(("127.0.0.1", p, "/api/stats"))
+    return tuple(endpoints)
+
+
 def backend_api_request(method, path, payload=None, timeout=15.0):
-    """向本地 monitor.py 发起直连 JSON API 请求（携带 X-NetMonitor 同源头，绕过系统代理）"""
-    host, port, _ = parse_api_endpoint(API_MINI_URL)
+    """向本地 monitor.py 发起直连 JSON API 请求（携带 X-NetMonitor 同源头，自动发现实际端口）"""
+    host, port, _ = get_active_api_endpoints()[0]
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
         headers = {
@@ -719,9 +741,13 @@ def launch_backend_if_needed(force_heal=False):
             return
     _last_backend_launch_time = now
 
-    host, port, _ = parse_api_endpoint(API_MINI_URL)
-    if check_backend_health(host, port, timeout=1.2):
-        return
+    checked = set()
+    for host, port, _ in get_active_api_endpoints():
+        if (host, port) in checked:
+            continue
+        checked.add((host, port))
+        if check_backend_health(host, port, timeout=1.0):
+            return
 
     monitor_py = os.path.join(BASE_DIR, "monitor.py")
     if not os.path.exists(monitor_py):
@@ -732,9 +758,9 @@ def launch_backend_if_needed(force_heal=False):
     target_exe = pythonw_candidate if os.path.exists(pythonw_candidate) else python_exe
     flags = 0x08000000 if os.name == "nt" else 0
 
-    if force_heal and is_tcp_port_open(host, port, timeout=0.35):
+    if force_heal:
         try:
-            log_event(f"检测到端口 {port} 被无响应进程占用，正在执行自愈清理旧 monitor.py...")
+            log_event("检测到后台服务持续无响应，正在执行自愈清理旧 monitor.py...")
             subprocess.run(
                 [target_exe, monitor_py, "--stop"],
                 cwd=BASE_DIR,
@@ -2847,22 +2873,50 @@ class MiniWidgetApp:
             self.root.after(300, self.open_or_focus_detail_window)
 
     def start_ipc_server(self):
-        """本地 IPC 监听：收到 WAKE_DETAIL 时唤醒详情窗口，收到 EXIT 时安全退出"""
+        """本地 IPC 监听：端口冲突（如 10013）时自动顺延备用端口并写入 widget_runtime.json"""
         def ipc_loop():
-            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            if not nm_config.IS_WINDOWS:
-                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                srv.bind(("127.0.0.1", IPC_PORT))
-                srv.listen(5)
-                self.ipc_srv = srv
-            except Exception:
+            srv = None
+            bound_port = None
+            candidates = [IPC_PORT] + [p for p in nm_config.IPC_FALLBACK_PORTS if p != IPC_PORT] + [0]
+            for port in candidates:
+                cand = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                if not nm_config.IS_WINDOWS:
+                    cand.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    cand.bind(("127.0.0.1", port))
+                    cand.listen(5)
+                    srv = cand
+                    bound_port = srv.getsockname()[1]
+                    break
+                except OSError:
+                    try:
+                        cand.close()
+                    except OSError:
+                        pass
+            if srv is None:
+                log_event("无法绑定任何本地 IPC 端口，单实例唤醒功能将不可用")
                 return
+
+            self.ipc_srv = srv
+            self.ipc_port = bound_port
+            if bound_port != IPC_PORT:
+                log_event(f"默认 IPC 端口 {IPC_PORT} 不可用，已自动顺延至备用端口 {bound_port}")
+            try:
+                nm_config.write_runtime_state(
+                    nm_config.WIDGET_RUNTIME, {"pid": os.getpid(), "ipc_port": bound_port}
+                )
+            except OSError:
+                pass
 
             while self.running:
                 try:
                     conn, _ = srv.accept()
+                    conn.settimeout(1.0)
                     data = conn.recv(1024)
+                    try:
+                        conn.sendall(b"NM_OK\n")
+                    except OSError:
+                        pass
                     conn.close()
                     if b"EXIT" in data:
                         log_event("IPC 接收到 EXIT 退出指令，正在安全关闭悬浮窗")
@@ -3345,6 +3399,7 @@ class MiniWidgetApp:
         self.running = False
         self._close_http_conn()
         nm_windows.remove_pid(nm_config.WIDGET_PID)
+        nm_config.remove_runtime_state(nm_config.WIDGET_RUNTIME)
         if self.detail_window and self.detail_window.root.winfo_exists():
             try:
                 self.detail_window.root.destroy()
@@ -3406,11 +3461,16 @@ class MiniWidgetApp:
         try:
             data = None
             last_err = None
-            endpoints = (parse_api_endpoint(API_MINI_URL), parse_api_endpoint(API_FULL_URL))
+            endpoints = get_active_api_endpoints()
 
             if self._http_conn is None:
-                h0, p0, _ = endpoints[0]
-                if not is_tcp_port_open(h0, p0, timeout=0.35):
+                open_ports = set()
+                for h, p, _ in endpoints:
+                    if (h, p) not in open_ports and is_tcp_port_open(h, p, timeout=0.35):
+                        open_ports.add((h, p))
+                        break
+                if not open_ports:
+                    h0, p0, _ = endpoints[0]
                     raise ConnectionRefusedError(f"端口 {h0}:{p0} 未监听")
 
             for host, port, path in endpoints:
@@ -3533,26 +3593,33 @@ class MiniWidgetApp:
 
 
 def check_or_wake_existing(silent_check=False):
-    """检测是否已有悬浮窗实例在运行。
+    """检测是否已有悬浮窗实例在运行（自动读取 widget_runtime.json 并校验 NM_OK 握手）。
     silent_check=False 时发送 WAKE_DETAIL 唤醒并弹出详情窗口；
     silent_check=True（--no-detail 静默开机启动模式）时仅检测已有实例存在并静默退出。
     """
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(0.5)
-        s.connect(("127.0.0.1", IPC_PORT))
-        if silent_check:
-            s.sendall(b"PING\n")
+    ports = []
+    for p in (nm_config.active_ipc_port(), IPC_PORT):
+        if p and p not in ports:
+            ports.append(p)
+    for port in ports:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(0.5)
+            s.connect(("127.0.0.1", port))
+            cmd = b"PING\n" if silent_check else b"WAKE_DETAIL\n"
+            s.sendall(cmd)
+            ack = s.recv(32)
             s.close()
-            log_event(f"静默模式检测到 {IPC_PORT} 端口已有悬浮窗实例运行，本进程静默退出")
-        else:
-            s.sendall(b"WAKE_DETAIL\n")
-            s.close()
-            log_event(f"成功连接到已有实例({IPC_PORT})，已发送 WAKE_DETAIL 唤醒指令")
-        return True
-    except Exception:
-        log_event(f"未检测到 {IPC_PORT} 端口已有实例，本进程将作为主悬浮窗启动")
-        return False
+            if b"NM_OK" in ack:
+                if silent_check:
+                    log_event(f"静默模式检测到 {port} 端口已有悬浮窗实例运行，本进程静默退出")
+                else:
+                    log_event(f"成功连接到已有实例({port})，已发送 WAKE_DETAIL 唤醒指令")
+                return True
+        except Exception:
+            continue
+    log_event(f"未检测到已有悬浮窗实例（候选端口 {ports}），本进程将作为主悬浮窗启动")
+    return False
 
 
 if __name__ == "__main__":
