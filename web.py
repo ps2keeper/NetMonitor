@@ -74,7 +74,7 @@ class ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.cache = TTLCache()
         self.index_html = _read_static("index.html")
         self.favicon = _read_static("favicon.svg")
-        port = address[1]
+        port = self.server_address[1]
         self.allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1", "localhost"}
         self.allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
 
