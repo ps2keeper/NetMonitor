@@ -4,6 +4,9 @@
 - process_traffic：小时粒度明细（日期, 小时, 进程, 域名），只用于追溯，按 HOURLY_RETENTION_DAYS 清理
 - daily_traffic：天粒度汇总（日期, 进程, 路径, 域名），看板与悬浮窗的全部统计都读这张表
 - route_traffic：小时粒度的代理/直连与出站节点统计
+- route_minute：分钟粒度的代理/直连统计，只服务看板“本小时”图表，保留 MINUTE_RETENTION_DAYS 天
+- rule_traffic：小时粒度的 Clash 匹配规则统计
+- sample_hourly：小时粒度的采样次数统计
 """
 from __future__ import annotations
 
@@ -16,6 +19,7 @@ import nm_config
 
 SCHEMA_VERSION = 1
 UNATTRIBUTED = "未归属（短连接）"
+MINUTE_RETENTION_DAYS = 2
 
 _UPSERT_HOURLY = """
     INSERT INTO process_traffic (
@@ -40,6 +44,29 @@ _UPSERT_DAILY = """
         download_bytes = download_bytes + excluded.download_bytes,
         proxy_bytes = proxy_bytes + excluded.proxy_bytes,
         direct_bytes = direct_bytes + excluded.direct_bytes
+"""
+
+_UPSERT_MINUTE = """
+    INSERT INTO route_minute (minute_str, route, upload_bytes, download_bytes)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(minute_str, route) DO UPDATE SET
+        upload_bytes = upload_bytes + excluded.upload_bytes,
+        download_bytes = download_bytes + excluded.download_bytes
+"""
+
+_UPSERT_RULE = """
+    INSERT INTO rule_traffic (date_str, hour_str, rule, route, upload_bytes, download_bytes)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(date_str, hour_str, rule, route) DO UPDATE SET
+        upload_bytes = upload_bytes + excluded.upload_bytes,
+        download_bytes = download_bytes + excluded.download_bytes
+"""
+
+_UPSERT_SAMPLE = """
+    INSERT INTO sample_hourly (date_str, hour_str, samples)
+    VALUES (?, ?, ?)
+    ON CONFLICT(date_str, hour_str) DO UPDATE SET
+        samples = samples + excluded.samples
 """
 
 _UPSERT_ROUTE = """
@@ -116,6 +143,34 @@ def _create_tables(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (date_str, hour_str, route, node)
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS route_minute (
+            minute_str TEXT NOT NULL,
+            route TEXT NOT NULL,
+            upload_bytes INTEGER NOT NULL DEFAULT 0,
+            download_bytes INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (minute_str, route)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS rule_traffic (
+            date_str TEXT NOT NULL,
+            hour_str TEXT NOT NULL,
+            rule TEXT NOT NULL,
+            route TEXT NOT NULL,
+            upload_bytes INTEGER NOT NULL DEFAULT 0,
+            download_bytes INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (date_str, hour_str, rule, route)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS sample_hourly (
+            date_str TEXT NOT NULL,
+            hour_str TEXT NOT NULL,
+            samples INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (date_str, hour_str)
+        )
+    """)
 
 
 def _migrate_v1(conn: sqlite3.Connection) -> None:
@@ -140,11 +195,15 @@ def _migrate_v1(conn: sqlite3.Connection) -> None:
 
 # --- 写入 ----------------------------------------------------------------------
 
-def write_batch(conn: sqlite3.Connection, proc_rows, route_rows) -> None:
+def write_batch(conn: sqlite3.Connection, proc_rows, route_rows, minute_rows=(),
+                rule_rows=(), sample_rows=()) -> None:
     """在一个事务中写入一批增量；失败时抛出异常，由调用方保留数据重试。
 
     proc_rows: (date, hour, process, path, host, up, down, proxy, direct)
     route_rows: (date, hour, route, node, up, down)
+    minute_rows: ("YYYY-MM-DD HH:MM", route, up, down)
+    rule_rows: (date, hour, rule, route, up, down)
+    sample_rows: (date, hour, samples)
     """
     proc_rows = list(proc_rows)
     with conn:
@@ -154,6 +213,9 @@ def write_batch(conn: sqlite3.Connection, proc_rows, route_rows) -> None:
             for d, _h, proc, path, host, up, down, px, dr in proc_rows
         ])
         conn.executemany(_UPSERT_ROUTE, list(route_rows))
+        conn.executemany(_UPSERT_MINUTE, list(minute_rows))
+        conn.executemany(_UPSERT_RULE, list(rule_rows))
+        conn.executemany(_UPSERT_SAMPLE, list(sample_rows))
 
 
 def backfill_initial_routes(conn: sqlite3.Connection, date_str: str, seed_proc_routes) -> None:
@@ -187,12 +249,14 @@ def prune(conn: sqlite3.Connection, today: date, hourly_days: int, daily_days: i
     """删除超出保留期的数据，返回删除的行数。保留天数为 0 表示不清理。"""
     removed = 0
     with conn:
+        minute_cutoff = (today - timedelta(days=MINUTE_RETENTION_DAYS)).isoformat()
+        removed += conn.execute("DELETE FROM route_minute WHERE minute_str < ?", (minute_cutoff,)).rowcount
         if hourly_days:
             cutoff = (today - timedelta(days=hourly_days)).isoformat()
             removed += conn.execute("DELETE FROM process_traffic WHERE date_str < ?", (cutoff,)).rowcount
         if daily_days:
             cutoff = (today - timedelta(days=daily_days)).isoformat()
-            for table in ("daily_traffic", "route_traffic", "process_traffic"):
+            for table in ("daily_traffic", "route_traffic", "process_traffic", "rule_traffic", "sample_hourly"):
                 removed += conn.execute(f"DELETE FROM {table} WHERE date_str < ?", (cutoff,)).rowcount
     return removed
 

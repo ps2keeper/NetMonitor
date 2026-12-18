@@ -149,6 +149,52 @@ class WebSecurityTest(unittest.TestCase):
             cfg.pop("db_file", None)
             nm_config.save_json_config(cfg)
 
+    def test_new_tracker_endpoints_and_candidate_csrf(self):
+        # 概览、表格、候选、节省量、导出 GET 接口正常返回
+        resp, data = self.request("GET", "/api/overview?range=24h")
+        self.assertEqual(resp.status, 200)
+        ov = json.loads(data)
+        self.assertEqual(ov["range"]["key"], "24h")
+        self.assertEqual(ov["split"]["proxy"]["total"], 101)
+
+        resp, data = self.request("GET", "/api/table?range=24h&dim=domain&scope=proxy")
+        self.assertEqual(resp.status, 200)
+        tbl = json.loads(data)
+        self.assertEqual(tbl["rows"][0]["host"], "cdn.test")
+
+        resp, csv_data = self.request("GET", "/api/export?range=24h&dim=domain&format=csv")
+        self.assertEqual(resp.status, 200)
+        self.assertIn("text/csv", resp.getheader("Content-Type"))
+        self.assertIn(b"cdn.test", csv_data)
+
+        # POST /api/candidates 强制校验 X-NetMonitor
+        plain = {"Content-Type": "application/json"}
+        self.assertEqual(self.request("POST", "/api/candidates", plain, json.dumps({"action": "add", "value": "cdn.test"}))[0].status, 403)
+
+        headers = {"Content-Type": "application/json", "X-NetMonitor": "1", "Origin": self.origin}
+        try:
+            resp, data = self.request("POST", "/api/candidates", headers, json.dumps({"action": "add", "value": "cdn.test"}))
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(json.loads(data)["count"], 1)
+
+            resp, data = self.request("GET", "/api/candidates?range=24h")
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(len(json.loads(data)["items"]), 1)
+
+            resp, data = self.request("GET", "/api/savings?days=7")
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(json.loads(data)["totals"]["candidates"], 1)
+
+            resp, rules_data = self.request("GET", "/api/export?format=rules")
+            self.assertEqual(resp.status, 200)
+            self.assertIn(b"DOMAIN-SUFFIX,cdn.test,DIRECT", rules_data)
+
+            # 非法域名应返回 400
+            resp, _ = self.request("POST", "/api/candidates", headers, json.dumps({"action": "add", "value": "<script>"}))
+            self.assertEqual(resp.status, 400)
+        finally:
+            self.request("POST", "/api/candidates", headers, json.dumps({"action": "remove", "value": "cdn.test"}))
+
 
 class DashboardTemplateTest(unittest.TestCase):
     """看板脚本中来自数据的字段必须经过 esc()。"""
