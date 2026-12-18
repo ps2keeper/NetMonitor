@@ -20,6 +20,7 @@ import time
 import urllib.parse
 from datetime import datetime, timedelta
 
+import insights
 import nm_config
 import nm_windows
 import storage
@@ -104,6 +105,20 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
 
     def send_json(self, payload, status: int = 200) -> None:
         self._send(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
+    def _send_download(self, body: bytes, content_type: str, filename: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def _host_allowed(self) -> bool:
         host = self.headers.get("Host")
@@ -278,7 +293,120 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
             "ranking": ranking,
         })
 
+    def get_overview(self, query):
+        now = datetime.now()
+        rng_key = query.get("range", "24h")
+        if rng_key not in insights.RANGE_KEYS:
+            rng_key = "24h"
+        cache_key = ("overview", rng_key, now.strftime("%Y-%m-%d %H:%M" if rng_key == "1h" else "%Y-%m-%d %H"))
+        cached = self.server.cache.get(cache_key)
+        if cached is None:
+            conn = self._db()
+            try:
+                rng = insights.resolve_range(conn, rng_key, now)
+                cached = insights.overview(conn, rng)
+            finally:
+                conn.close()
+            self.server.cache.set(cache_key, cached, 3.0 if rng_key in ("1h", "24h") else 10.0)
+        collector = self.server.collector
+        self.send_json({
+            "realtime": collector.realtime_snapshot(),
+            "collector": collector.status_snapshot(),
+            "candidates_count": len(insights.load_candidates()),
+            **cached,
+        })
+
+    def get_table(self, query):
+        now = datetime.now()
+        rng_key = query.get("range", "24h")
+        dim = query.get("dim", "domain")
+        sort_by = query.get("sort", "total")
+        scope = query.get("scope", "all")
+        search = query.get("search", "").strip()[:100]
+        start_text = query.get("start")
+        end_text = query.get("end")
+        try:
+            limit = int(query.get("limit", "300"))
+        except ValueError:
+            limit = 300
+        cache_key = ("table", rng_key, dim, sort_by, scope, search, start_text, end_text, limit)
+        cached = self.server.cache.get(cache_key)
+        if cached is None:
+            conn = self._db()
+            try:
+                rng = insights.resolve_range(conn, rng_key, now)
+                ws, we = insights.parse_window(rng, start_text, end_text)
+                cached = insights.table(conn, rng, dim, ws, we, search=search, sort=sort_by, limit=limit, scope=scope)
+            finally:
+                conn.close()
+            self.server.cache.set(cache_key, cached, 3.0 if rng_key in ("1h", "24h") else 10.0)
+        self.send_json(cached)
+
+    def get_candidates(self, query):
+        now = datetime.now()
+        rng_key = query.get("range", "24h")
+        conn = self._db()
+        try:
+            rng = insights.resolve_range(conn, rng_key, now)
+            payload = insights.candidates_view(conn, rng, now)
+        finally:
+            conn.close()
+        self.send_json(payload)
+
+    def get_savings(self, query):
+        now = datetime.now()
+        try:
+            days = max(7, min(int(query.get("days", "30")), 90))
+        except ValueError:
+            days = 30
+        conn = self._db()
+        try:
+            payload = insights.savings_view(conn, now, days=days)
+        finally:
+            conn.close()
+        self.send_json(payload)
+
+    def get_export(self, query):
+        now = datetime.now()
+        fmt = query.get("format", "csv").lower()
+        stamp = now.strftime("%Y%m%d_%H%M")
+        if fmt == "rules":
+            candidates = insights.load_candidates()
+            text = insights.rules_text(candidates, now).encode("utf-8")
+            return self._send_download(text, "text/plain; charset=utf-8", f"netmonitor_direct_rules_{stamp}.yaml")
+        rng_key = query.get("range", "24h")
+        dim = query.get("dim", "domain")
+        sort_by = query.get("sort", "total")
+        scope = query.get("scope", "all")
+        search = query.get("search", "").strip()[:100]
+        conn = self._db()
+        try:
+            rng = insights.resolve_range(conn, rng_key, now)
+            ws, we = insights.parse_window(rng, query.get("start"), query.get("end"))
+            tbl = insights.table(conn, rng, dim, ws, we, search=search, sort=sort_by, limit=1000, scope=scope)
+        finally:
+            conn.close()
+        if fmt == "json":
+            body = json.dumps(tbl, ensure_ascii=False, indent=2).encode("utf-8")
+            return self._send_download(body, "application/json; charset=utf-8", f"netmonitor_{dim}_{rng.key}_{stamp}.json")
+        body = insights.export_csv(tbl)
+        self._send_download(body, "text/csv; charset=utf-8", f"netmonitor_{dim}_{rng.key}_{stamp}.csv")
+
     # --- POST -------------------------------------------------------------------
+
+    def post_candidates(self, body):
+        action = str(body.get("action") or "add")
+        value = body.get("value")
+        ctype = body.get("type")
+        try:
+            items = insights.update_candidates(action, value, ctype=ctype)
+        except ValueError as e:
+            return self.send_json({"status": "error", "message": str(e)}, 400)
+        except OSError:
+            logger.warning("保存直连候选失败", exc_info=True)
+            return self.send_json({"status": "error", "message": "save failed"}, 500)
+        self.server.cache.clear()
+        self.send_json({"status": "ok", "items": items, "count": len(items)})
 
     def post_theme(self, body):
         theme = str(body.get("theme") or "")
@@ -369,11 +497,17 @@ GET_ROUTES = {
     "/api/health": WebHandler.get_health,
     "/api/stats": WebHandler.get_stats,
     "/api/mini/stats": WebHandler.get_mini_stats,
+    "/api/overview": WebHandler.get_overview,
+    "/api/table": WebHandler.get_table,
+    "/api/candidates": WebHandler.get_candidates,
+    "/api/savings": WebHandler.get_savings,
+    "/api/export": WebHandler.get_export,
     "/api/config/storage": WebHandler.get_storage_config,
     "/api/config/autostart": WebHandler.get_autostart_config,
 }
 POST_ROUTES = {
     "/api/theme": WebHandler.post_theme,
+    "/api/candidates": WebHandler.post_candidates,
     "/api/mini/launch": WebHandler.post_mini_launch,
     "/api/shutdown": WebHandler.post_shutdown,
     "/api/config/storage": WebHandler.post_storage_config,

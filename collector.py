@@ -65,6 +65,14 @@ def _process_identity(meta: dict) -> tuple[str, str, str]:
     return proc, path, host
 
 
+def _rule_name(conn: dict) -> str:
+    rule = str(conn.get("rule") or "").strip()
+    payload = str(conn.get("rulePayload") or "").strip()
+    if not rule:
+        return "MATCH"
+    return f"{rule}, {payload}" if payload else rule
+
+
 def _empty_realtime() -> dict:
     return {
         "current_down_speed": 0, "current_up_speed": 0, "process_speeds": {},
@@ -90,6 +98,9 @@ class TrafficCollector(threading.Thread):
         self._debt = [0, 0]            # 归因暂时超过全局计数的部分，从后续“未归属”中扣回
         self.pending_proc: dict = {}   # (date, hour, proc, path, host) -> [up, down, proxy, direct]
         self.pending_route: dict = {}  # (date, hour, route, node) -> [up, down]
+        self.pending_minute: dict = {} # ("YYYY-MM-DD HH:MM", route) -> [up, down]
+        self.pending_rule: dict = {}   # (date, hour, rule, route) -> [up, down]
+        self.pending_samples: dict = {} # (date, hour) -> count
         self.last_snapshot_time = None
         self._clash = None
         self._clash_resolved_at = 0.0
@@ -202,8 +213,11 @@ class TrafficCollector(threading.Thread):
         self.last_snapshot_time = now_ts
         date_str = now_dt.strftime("%Y-%m-%d")
         hour_str = now_dt.strftime("%H")
+        minute_str = now_dt.strftime("%Y-%m-%d %H:%M")
         is_initial_seed = self.first_poll
         self.first_poll = False
+        if not is_initial_seed:
+            self.pending_samples[(date_str, hour_str)] = self.pending_samples.get((date_str, hour_str), 0) + 1
 
         seen_ids = set()
         proc_deltas = {}
@@ -253,6 +267,12 @@ class TrafficCollector(threading.Thread):
             self._add_pending_proc((date_str, hour_str, proc, path, host), delta_up, delta_down, proxy_bytes, direct_bytes)
             if route != "reject":
                 self._add_pending_route((date_str, hour_str, route, node), delta_up, delta_down)
+                minute_acc = self.pending_minute.setdefault((minute_str, route), [0, 0])
+                minute_acc[0] += delta_up
+                minute_acc[1] += delta_down
+                rule_acc = self.pending_rule.setdefault((date_str, hour_str, _rule_name(conn), route), [0, 0])
+                rule_acc[0] += delta_up
+                rule_acc[1] += delta_down
                 route_speed[route][0] += delta_up
                 route_speed[route][1] += delta_down
 
@@ -359,12 +379,16 @@ class TrafficCollector(threading.Thread):
     def flush(self) -> bool:
         """写入缓冲中的全部增量；失败时保留，下一轮重试。"""
         with self._db_lock:
-            if not self.pending_proc and not self.pending_route:
+            if (not self.pending_proc and not self.pending_route and not self.pending_minute
+                    and not self.pending_rule and not self.pending_samples):
                 return True
             proc_rows = [(*key, *vals) for key, vals in self.pending_proc.items()]
             route_rows = [(*key, *vals) for key, vals in self.pending_route.items()]
+            minute_rows = [(*key, *vals) for key, vals in self.pending_minute.items()]
+            rule_rows = [(*key, *vals) for key, vals in self.pending_rule.items()]
+            sample_rows = [(*key, count) for key, count in self.pending_samples.items()]
             try:
-                storage.write_batch(self._db(), proc_rows, route_rows)
+                storage.write_batch(self._db(), proc_rows, route_rows, minute_rows, rule_rows, sample_rows)
             except sqlite3.Error as e:
                 self._reset_db()
                 with self.lock:
@@ -376,6 +400,9 @@ class TrafficCollector(threading.Thread):
                 return False
             self.pending_proc.clear()
             self.pending_route.clear()
+            self.pending_minute.clear()
+            self.pending_rule.clear()
+            self.pending_samples.clear()
             with self.lock:
                 if self.status["last_write_error"] is not None:
                     logger.info("数据库写入已恢复")
