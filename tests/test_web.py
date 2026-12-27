@@ -31,9 +31,10 @@ class WebSecurityTest(unittest.TestCase):
         cls.db = os.path.join(cls.tmp, "w.db")
         storage.init_db(cls.db)
         conn = storage.connect(cls.db)
-        today = datetime.now().strftime("%Y-%m-%d")
-        storage.write_batch(conn, [(today, "10", "steam.exe", r"C:\Steam\steam.exe", "cdn.test", 1, 100, 101, 0)],
-                            [(today, "10", "proxy", "HK", 1, 100)])
+        # 用当前小时而不是固定钟点，否则在该钟点之前运行时数据落在未来，24h 范围查不到
+        today, hour = datetime.now().strftime("%Y-%m-%d %H").split()
+        storage.write_batch(conn, [(today, hour, "steam.exe", r"C:\Steam\steam.exe", "cdn.test", 1, 100, 101, 0)],
+                            [(today, hour, "proxy", "HK", 1, 100)])
         conn.close()
         cls.server = web.ThreadedServer(("127.0.0.1", 0), StubCollector(), cls.db)
         cls.port = cls.server.server_address[1]
